@@ -2,12 +2,36 @@
 
 import asyncio
 from functools import partial
-from urllib.parse import urlparse
+from typing import Any as TypingAny
+from typing import List as TypingList
+from typing import Tuple
+from urllib import parse
 
-from traitlets import Any, Dict, Unicode, default
+from traitlets import Any, Bunch, Dict, List, TraitError, Unicode, default, validate
 
 from .kv_proxy import TKvProxy
 from .traefik_utils import deep_merge
+
+
+def _sentinel_address(endpoint: str) -> Tuple[str, int]:
+    try:
+        url = parse.urlsplit(f"//{endpoint}")
+        if (
+            not url.hostname
+            or not url.port
+            or url.username is not None
+            or url.path
+            or url.query
+            or url.fragment
+            or any(character.isspace() for character in endpoint)
+        ):
+            raise ValueError
+        return url.hostname, url.port
+    except ValueError as error:
+        raise TraitError(
+            "redis_sentinel_hosts must contain host:port entries "
+            "(use [IPv6]:port for IPv6)."
+        ) from error
 
 
 class TraefikRedisProxy(TKvProxy):
@@ -21,15 +45,35 @@ class TraefikRedisProxy(TKvProxy):
     redis_username = Unicode(config=True, help="The redis username")
     redis_password = Unicode(config=True, help="The redis password")
 
+    redis_sentinel_hosts = List(
+        Unicode(),
+        config=True,
+        help="Sentinel host:port endpoints. Use [IPv6]:port for IPv6. An empty list uses redis_url.",
+    )
+    redis_sentinel_master = Unicode(
+        "mymaster", config=True, help="The master service name monitored by Sentinel."
+    )
+    redis_sentinel_password = Unicode(
+        config=True,
+        help="The Sentinel password. If empty, use redis_password.",
+    )
+
+    @validate("redis_sentinel_hosts")
+    def _validate_sentinel_hosts(self, proposal: Bunch) -> TypingList[str]:
+        for endpoint in proposal.value:
+            _sentinel_address(endpoint)
+        return proposal.value
+
     redis_client_kwargs = Dict(
         config=True,
         help="Additional keyword arguments to pass through to the `redis.asyncio.Redis` constructor",
     )
 
     redis = Any()
+    _redis_sentinel = Any()
 
     @default("redis")
-    def _connect_redis(self):
+    def _connect_redis(self) -> TypingAny:
         try:
             from redis.asyncio import Redis
         except ImportError:
@@ -37,7 +81,7 @@ class TraefikRedisProxy(TKvProxy):
                 "Please install `redis` package to use traefik-proxy with redis"
             )
 
-        url = urlparse(self.redis_url)
+        url = parse.urlparse(self.redis_url)
         if url.port:
             port = url.port
         else:
@@ -55,39 +99,77 @@ class TraefikRedisProxy(TKvProxy):
             from redis.backoff import ExponentialBackoff
             from redis.exceptions import BusyLoadingError, ConnectionError, TimeoutError
 
-            # works out to ~30 seconds, e.g. handling redis server restart
-            # sum(ExponentialBackoff(cap=5).compute(i) for i in range(15))
-            kwargs["retry"] = Retry(ExponentialBackoff(cap=5), 15)
+            # Sentinel retries must outlast master failure detection and election.
+            # Direct Redis keeps its existing restart retry policy.
+            retries = 30 if self.redis_sentinel_hosts else 15
+            kwargs["retry"] = Retry(ExponentialBackoff(cap=5), retries)
             kwargs["retry_on_error"] = [BusyLoadingError, ConnectionError, TimeoutError]
+        if self.redis_sentinel_hosts:
+            # Bound each attempt to connect to a failed master.
+            kwargs["socket_connect_timeout"] = 5
         if self.redis_password:
             kwargs["password"] = self.redis_password
         if self.redis_username:
             kwargs["username"] = self.redis_username
         kwargs.update(self.redis_client_kwargs)
+        if self.redis_sentinel_hosts:
+            from redis.asyncio import Sentinel
+            from redis.asyncio.retry import Retry
+            from redis.backoff import ExponentialBackoff
+
+            # Discovery has separate credentials and bounded I/O. Do not apply
+            # master retries here: an unavailable Sentinel must not block peers.
+            self._redis_sentinel = Sentinel(
+                [_sentinel_address(endpoint) for endpoint in self.redis_sentinel_hosts],
+                sentinel_kwargs={
+                    "password": self.redis_sentinel_password
+                    or self.redis_password
+                    or None,
+                    "socket_connect_timeout": 5,
+                    "socket_timeout": 5,
+                    "retry": Retry(ExponentialBackoff(), 0),
+                },
+            )
+            kwargs.pop("host", None)
+            kwargs.pop("port", None)
+            return self._redis_sentinel.master_for(self.redis_sentinel_master, **kwargs)
         return Redis(**kwargs)
 
-    async def _cleanup(self):
+    async def _cleanup(self) -> None:
         f = super()._cleanup()
         if f is not None:
             await f
-        if hasattr(self.redis, 'aclose'):
-            aclose = self.redis.aclose
-        else:
-            # redis < 5.0.1
-            aclose = self.redis.close
-        await aclose()
+        clients = []
+        # Do not construct a client just to clean it up after failed startup.
+        if "redis" in self._trait_values:
+            clients.append(self.redis)
+        if self._redis_sentinel is not None:
+            clients.extend(self._redis_sentinel.sentinels)
+        await asyncio.gather(
+            *(
+                client.aclose() if hasattr(client, "aclose") else client.close()
+                for client in clients
+            )
+        )
 
     def _setup_traefik_static_config(self):
         self.log.debug("Setting up the redis provider in the traefik static config")
-        url = urlparse(self.redis_url)
+        url = parse.urlparse(self.redis_url)
         redis_config = {
-            "endpoints": [url.netloc],
+            "endpoints": self.redis_sentinel_hosts or [url.netloc],
             "rootKey": self.kv_traefik_prefix,
         }
+        if self.redis_sentinel_hosts or "db" in self.redis_client_kwargs:
+            redis_config["db"] = self.redis_client_kwargs.get("db", 0)
         if self.redis_username:
             redis_config["username"] = self.redis_username
         if self.redis_password:
             redis_config["password"] = self.redis_password
+        if self.redis_sentinel_hosts:
+            redis_config["sentinel"] = {"masterName": self.redis_sentinel_master}
+            sentinel_password = self.redis_sentinel_password or self.redis_password
+            if sentinel_password:
+                redis_config["sentinel"]["password"] = sentinel_password
 
         self.static_config = deep_merge(
             self.static_config, {"providers": {"redis": redis_config}}
