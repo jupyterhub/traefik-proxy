@@ -220,10 +220,11 @@ async def test_redis_sentinel_discovery_timeout(tmp_path: Path) -> None:
     finally:
         await proxy._cleanup()
         server.close()
-        await server.wait_closed()
         for writer in writers:
             writer.close()
             await writer.wait_closed()
+        # Python 3.12+ waits here until accepted connections close.
+        await server.wait_closed()
 
 
 def _unused_port() -> int:
