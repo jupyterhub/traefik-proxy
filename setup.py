@@ -25,7 +25,7 @@ setup(
             "jupyterhub-traefik-proxy[redis,etcd,consul,yaml]",
             "certipy",
             "notebook>=4.0",
-            "pytest",
+            "pytest<9",  # pytest-asyncio<0.23 uses fixture internals removed in pytest 9
             "pytest-asyncio>=0.17,<0.23",  # FIXME: unpin pytest-asyncio
             "pytest-cov",
             "websockets",

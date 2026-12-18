@@ -507,7 +507,7 @@ class TraefikProxy(Proxy):
                 self.static_config, self.extra_static_config
             )
 
-        self.log.info(f"Writing traefik static config: {self.static_config}")
+        self.log.info("Writing traefik static config: %s", self.static_config_file)
 
         try:
             handler = traefik_utils.TraefikConfigFileHandler(self.static_config_file)

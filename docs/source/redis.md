@@ -108,6 +108,34 @@ Based on how Redis is configured and started, TraefikRedisProxy needs to be told
 
 :::
 
+## Redis Sentinel
+
+Use Redis Sentinel to let JupyterHub and Traefik discover the current Redis primary. In `jupyterhub_config.py`, set:
+
+```python
+c.JupyterHub.proxy_class = "traefik_redis"
+c.TraefikRedisProxy.redis_sentinel_hosts = [
+    "sentinel-1.example.org:26379",
+    "sentinel-2.example.org:26379",
+    "sentinel-3.example.org:26379",
+]
+c.TraefikRedisProxy.redis_sentinel_master = "mymaster"
+```
+
+Use `host:port` for each Sentinel endpoint and `[IPv6]:port` for IPv6 addresses. When the list is empty, the proxy
+connects directly to `redis_url`.
+
+Set `redis_username` and `redis_password` for authentication to Redis. If Sentinel uses a different password, set
+`redis_sentinel_password`. If you do not set it, the proxy uses `redis_password` to authenticate to Sentinel.
+To select a Redis database other than the default (`0`), set `redis_client_kwargs = {"db": 2}` on `TraefikRedisProxy`.
+
+When JupyterHub starts Traefik, it writes the Sentinel settings to Traefik's static configuration. When you run
+Traefik separately, configure the same Sentinel endpoints and database under `[providers.redis]`. Set `masterName`
+and, if necessary, `password` under `[providers.redis.sentinel]`.
+
+Set `notify-keyspace-events KEA` on every Redis node so Traefik receives route updates after failover. If Redis
+requires a password for replication, set `masterauth` on every node so the old primary can rejoin as a replica.
+
 ## Externally managed TraefikRedisProxy
 
 If `traefik` is used as an externally managed service, then make sure you follow the steps enumerated below:
